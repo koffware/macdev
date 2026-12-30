@@ -191,9 +191,11 @@ public struct FPMStatus: Decodable, Sendable {
 public struct MutationResult: Decodable, Sendable {
     public let id: String?
     public let changed: Bool?
+    /// Set when the change succeeded but a background job could not follow it.
+    public let warning: String?
     public let backupPath: String?
     enum CodingKeys: String, CodingKey {
-        case id, changed
+        case id, changed, warning
         case backupPath = "backup_path"
     }
 }

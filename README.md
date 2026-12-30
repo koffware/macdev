@@ -1,6 +1,6 @@
 # macdev
 
-A CLI for managing local macOS development servers — nginx virtual hosts, PHP-FPM versions, and trusted SSL certificates — all backed by Homebrew.
+A CLI for managing local macOS development servers — nginx virtual hosts, PHP-FPM versions, trusted SSL certificates, and background jobs — all backed by Homebrew.
 
 ## Requirements
 
@@ -212,6 +212,39 @@ macdev nginx test      # test config only
 ```
 
 `reload` always runs `nginx -t` first and aborts if the config has errors.
+
+### Background jobs
+
+Run a command on a schedule, or keep a worker running. Run `job add` from the project folder:
+
+```bash
+# Every night at 03:00
+macdev job add cleanup --cron '0 3 * * *' -- bin/console app:cleanup
+
+# Keep a worker running; it restarts whenever it exits
+macdev job add scheduler --worker -- bin/console messenger:consume scheduler_default --time-limit=3600
+
+# Pipes and && need a shell
+macdev job add report --cron @daily -- sh -c 'php bin/report | gzip > var/report.gz'
+
+macdev job list
+macdev job run cleanup         # run now
+macdev job restart scheduler   # e.g. after changing code a worker has loaded
+macdev job stop scheduler      # stays stopped after login, until job start
+macdev job start scheduler
+macdev job logs scheduler -f
+macdev job remove cleanup
+```
+
+- Jobs run in the project folder with the PHP version of its site, and `macdev php switch` moves them
+  along with the site. Use `--php 8.4` to fix a version, or `--dir` to choose another folder.
+- Symfony Scheduler (`#[AsSchedule]`) keeps its own times and needs a worker, not a cron job.
+- Schedules use five cron fields or `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`, in local time.
+- Jobs are run by launchd while you are logged in. Runs missed during sleep happen once on wake;
+  runs missed while the Mac is off or you are logged out are skipped.
+- A worker that exits is started again, at most about every 10 seconds.
+- Each job is a file in `~/Library/LaunchAgents/` named `dev.macdev.job.<name>.plist`. Output goes to
+  `~/.macdev/logs/jobs/<name>.log`; a log over 10 MB is moved to `.log.1` when the job is next loaded.
 
 ## How it works
 

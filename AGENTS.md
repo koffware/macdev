@@ -41,11 +41,14 @@ macdev php switch 8.4
 macdev php switch 8.2 --domain myapp.test
 macdev ssl create myapp.test
 macdev nginx reload | restart | stop | start | test
+macdev job add cleanup --cron '0 3 * * *' -- bin/console app:cleanup
+macdev job add scheduler --worker -- bin/console messenger:consume scheduler_default
+macdev job list | run | restart | stop | start | logs | remove
 ```
 
 ## Architecture
 
-`macdev` is a Click-based CLI with four management command groups and a JSON API group:
+`macdev` is a Click-based CLI with five management command groups and a JSON API group:
 
 - **`cli.py`** — entry point; assembles the command groups into the `macdev` root command
 - **`config.py`** — derives all paths from `brew --prefix` at import time; nothing is hardcoded
@@ -61,6 +64,8 @@ macdev nginx reload | restart | stop | start | test
 - **`services.py`** — Homebrew JSON status, validated service controls, and bounded child-process execution
 - **`service_facts.py`** — read-only per-service facts: process tree (PID, uptime, memory), listening ports via `lsof`, logs named by the launchd job or the service's own config (nginx, PHP-FPM), plain explanations of failures with Terminal commands MacDev never runs, and the service's own config test (`nginx -t`, `php-fpm -t`, `dnsmasq --test`)
 - **`docker.py`** — Docker containers, Compose projects (grouped by `com.docker.compose.*` labels), and images through the `docker` CLI; the app shows its section only when a CLI is found. Actions target only containers/images the engine lists, start projects in `depends_on` order, never pass `--force`, and never remove volumes; Compose itself is never run
+- **`jobs.py`** — cron-style jobs and always-running workers as launchd LaunchAgents (`dev.macdev.job.<name>.plist`, the only record of a job); jobs follow their site's PHP version through `sync_php()`, called after every site PHP change
+- **`schedule.py`** — parses cron expressions into launchd `StartCalendarInterval` entries and computes the next run; no I/O
 - **`transactions.py`** — atomic writes, rollback, directory locks, and stale-revision checks
 - **`ssl.py`** — thin wrapper around `mkcert`; certs stored at `~/.macdev/certs/<domain_with_underscores>.pem`
 - **`nginx.py`** — runs `nginx -t` before every reload to prevent broken configs from being applied
@@ -75,6 +80,7 @@ for the native bridge. Use temporary configs and stub nginx/Homebrew operations 
 do not switch real sites, restart services, or install/uninstall extensions merely to
 validate the UI. PHP settings apply to FPM defaults, not php-cli.ini. Keep built-in
 modules and modules from other managers separate from uninstallable PECL packages.
+Job tests never load real LaunchAgents: `tests/conftest.py` redirects the folder and blocks `launchctl`.
 Docker tests stub the `docker` CLI; never start, stop, or remove real containers to validate the UI.
 Site removal keeps a recoverable configuration backup and never removes project files
 or certificates. Certificate generation requires an existing mkcert authority; trust

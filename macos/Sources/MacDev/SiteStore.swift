@@ -410,6 +410,7 @@ final class SiteStore: ObservableObject {
             let result = try await backend.saveSite(
                 site: site, domain: domain, root: root,
                 version: version, certificate: certificate, key: key)
+            warning = result.warning
             if let site, let newID = result.id, newID != site.id { siteGroups.replace(site.id, with: newID) }
             selection = result.id
             search = ""
@@ -637,7 +638,9 @@ final class SiteStore: ObservableObject {
                 progress.mark(.recheck, .done)
             }
             begin(.rewire)
-            _ = try await paced { try await backend.switchPHP(siteID: site.id, version: version) }
+            let change = try await paced { try await backend.switchPHP(siteID: site.id, version: version) }
+            // The restart may have left a warning of its own; keep both.
+            if let note = change.warning { warning = [warning, note].compactMap { $0 }.joined(separator: "\n") }
             progress.succeed()
             status = progress.headline
         } catch {

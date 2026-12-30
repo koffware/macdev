@@ -7,6 +7,7 @@ import click
 
 from .config import NGINX_SERVERS_DIR
 from .docker import find_docker
+from .jobs import with_job_sync
 from .php import get_cli_version, get_fpm_socket, get_installed_versions, get_service_names, switch_site_php
 from .site_files import LOG_KINDS, MAX_LOG_LINES
 from .sites import read_sites, site_log
@@ -58,7 +59,7 @@ def snapshot_command():
 @click.option("--version", required=True)
 def switch_php_command(site: str, version: str):
     """Change one site's PHP version and validate/reload nginx."""
-    respond(lambda: {"changed": switch_site_php(site, version)})
+    respond(lambda: with_job_sync({"changed": switch_site_php(site, version)}))
 
 
 @api.command("php-fpm-status")
@@ -100,7 +101,7 @@ def create_site_command(domain, root, version, cert, key):
 def update_site_command(site, revision, domain, root, version, cert, key):
     from .site_manager import update_site
 
-    respond(lambda: update_site(site, revision, domain, root, version, cert, key))
+    respond(lambda: with_job_sync(update_site(site, revision, domain, root, version, cert, key)))
 
 
 @api.command("delete-site")

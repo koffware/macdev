@@ -382,6 +382,10 @@ def php_switch(version: str, domain: str | None, all_vhosts: bool):
         _ensure_fpm(version, socket)
         _switch_vhost(detected, version, socket)
 
+    from .jobs import report_php_sync  # local import: jobs.py uses this module
+
+    report_php_sync()
+
 
 def _ensure_fpm(version: str, socket: str) -> None:
     """Restart VERSION's FPM once when it does not answer at SOCKET; fail before any site changes."""
