@@ -70,6 +70,20 @@ public struct Backend: Sendable {
         try await request(["site-log", "--site", siteID, "--kind", kind, "--lines", String(lines)])
     }
 
+    public func jobs() async throws -> JobList { try await request(["jobs"]) }
+
+    /// Creates a job, or replaces the one the draft was opened from.
+    public func saveJob(_ draft: JobDraft) async throws -> JobList { try await request(draft.arguments) }
+
+    /// run, restart, stop, start, or remove one job.
+    public func jobAction(name: String, action: String) async throws -> JobList {
+        try await request(["job-action", "--name", name, "--action", action])
+    }
+
+    public func jobLog(name: String, lines: Int = 100) async throws -> LogTail {
+        try await request(["job-log", "--name", name, "--lines", String(lines)])
+    }
+
     public func docker() async throws -> DockerState { try await request(["docker"]) }
 
     /// start, stop, restart, or remove one container; the backend refuses containers Docker does not list.

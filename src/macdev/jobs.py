@@ -8,13 +8,14 @@ import contextlib
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 import click
@@ -23,7 +24,8 @@ from rich.markup import escape
 from .config import BREW, NGINX_SERVERS_DIR
 from .schedule import parse_cron
 from .services import run_checked
-from .transactions import atomic_write
+from .site_files import stat_log, tail
+from .transactions import atomic_write, revision
 from .utils import collapse_home, console, err_console
 
 LAUNCH_AGENTS = Path.home() / "Library/LaunchAgents"
@@ -40,6 +42,10 @@ SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 # How long launchd lets a job finish after SIGTERM before killing it.
 EXIT_TIMEOUT = 10
 MAX_LOG_BYTES = 10 * 1024 * 1024
+
+# Words a shell would act on; launchd would hand them to the program as plain text.
+SHELL_OPERATORS = {"|", "||", "&", "&&", ";", "<", ">", ">>", "2>", "2>&1"}
+JOB_ACTIONS = ("run", "restart", "stop", "start", "remove")
 
 FAILURES = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
 
@@ -88,7 +94,14 @@ class Job:
     @property
     def command(self) -> str:
         program, *arguments = self.definition["ProgramArguments"]
-        return " ".join([Path(program).name, *arguments])
+        return shlex.join([Path(program).name, *arguments])
+
+    @property
+    def editable_command(self) -> str:
+        """The command as someone would type it; saving it again gives the same job."""
+        program, *arguments = self.definition["ProgramArguments"]
+        managed_php = program.startswith(str(BREW / "opt/php")) and program.endswith("/bin/php")
+        return shlex.join(["php" if managed_php else program, *arguments])
 
 
 @dataclass(frozen=True)
@@ -319,6 +332,14 @@ def add_job(job: Job) -> None:
     _install(job)
 
 
+def update_job(job: Job, expected_revision: str) -> None:
+    """Replace a job's definition, keeping it stopped if it was."""
+    current = read_job(job.name)
+    if revision(current.path.read_bytes()) != expected_revision:
+        raise ValueError("The job changed since it was opened. Refresh and try again.")
+    _install(Job(job.name, {**job.definition, "Disabled": True}) if current.stopped else job)
+
+
 def set_stopped(name: str, stopped: bool) -> bool:
     """Stop a job until it is started again, including across logins. Return whether anything changed."""
     job = read_job(name)
@@ -348,6 +369,91 @@ def remove_job(name: str) -> None:
         raise ValueError(f"There is no job named {name}. See: macdev job list")
     _unload(name)
     path.unlink()
+
+
+def parse_command(text: str) -> list[str]:
+    """Split a typed command line, refusing shell syntax that would silently not work."""
+    try:
+        words = shlex.split(text)
+    except ValueError as exc:
+        raise ValueError(f"Check the quotes in the command: {exc}.") from exc
+    operators = sorted(SHELL_OPERATORS.intersection(words))
+    if operators:
+        raise ValueError(f"'{operators[0]}' needs a shell. Use: sh -c '…' with the whole command inside the quotes.")
+    return words
+
+
+def state_name(job: Job, state: JobState) -> str:
+    if job.stopped:
+        return "stopped"
+    if not state.loaded:
+        return "not-loaded"
+    if state.pid:
+        return "running"
+    return "restarting" if job.is_worker else "scheduled"
+
+
+def describe_job(name: str) -> dict:
+    """One job for the desktop app; a damaged definition is described by its error."""
+    try:
+        job = read_job(name)
+        state = read_state(name)
+        upcoming = None
+        if job.cron and not job.stopped:
+            upcoming = parse_cron(job.cron).next_run(datetime.now().astimezone())
+        return {
+            "name": name,
+            "state": state_name(job, state),
+            "cron": job.cron,
+            "next_run": f"{upcoming.astimezone(timezone.utc):%Y-%m-%dT%H:%M:%SZ}" if upcoming else None,
+            "pid": state.pid,
+            "last_exit": state.last_exit,
+            "php_version": job.php,
+            "follows_site": job.follows_site,
+            "directory": str(job.directory),
+            "command": job.editable_command,
+            "log": asdict(stat_log("output", str(job.log))),
+            "config_path": str(job.path),
+            "revision": revision(job.path.read_bytes()),
+            "error": None,
+        }
+    except FAILURES as exc:
+        return {"name": name, "state": "unreadable", "config_path": str(plist_path(name)), "error": str(exc)}
+
+
+def list_jobs() -> dict:
+    return {"jobs": [describe_job(name) for name in job_names()]}
+
+
+def save_job(
+    name: str, command: str, directory: str, *, cron: str | None, php: str | None, expected_revision: str | None
+) -> dict:
+    """Create a job, or replace the one whose revision is given."""
+    job = build_job(name, parse_command(command), Path(directory), cron=cron or None, php=php or None)
+    if expected_revision:
+        update_job(job, expected_revision)
+    else:
+        add_job(job)
+    return list_jobs()
+
+
+def job_action(name: str, action: str) -> dict:
+    if action in {"run", "restart"}:
+        kick(name, restart=action == "restart")
+    elif action in {"stop", "start"}:
+        set_stopped(name, action == "stop")
+    elif action == "remove":
+        remove_job(name)
+    else:
+        raise ValueError("Unsupported job action.")
+    return list_jobs()
+
+
+def job_log(name: str, lines: int) -> dict:
+    log = read_job(name).log
+    if not log.is_file():
+        return {"path": str(log), "lines": [], "exists": False}
+    return {"path": str(log), "lines": tail(log, lines), "exists": True}
 
 
 def _with_php(job: Job, version: str) -> Job:
@@ -413,13 +519,9 @@ def _next_run(job: Job) -> str:
 
 
 def _state_text(job: Job, state: JobState) -> str:
-    if job.stopped:
-        return "[dim]stopped[/dim]"
-    if not state.loaded:
-        return "[red]not loaded[/red]"
-    if state.pid:
-        return "[green]running[/green]"
-    return "[yellow]restarting[/yellow]" if job.is_worker else "[green]scheduled[/green]"
+    name = state_name(job, state)
+    color = {"stopped": "dim", "not-loaded": "red", "restarting": "yellow"}.get(name, "green")
+    return f"[{color}]{name.replace('-', ' ')}[/{color}]"
 
 
 def _exit_text(state: JobState) -> str:

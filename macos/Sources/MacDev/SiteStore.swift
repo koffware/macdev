@@ -28,6 +28,9 @@ final class SiteStore: ObservableObject {
     @Published private(set) var servicesRevision = 0
     @Published private(set) var servicesError: String?
     @Published private(set) var isLoadingServices = false
+    @Published private(set) var jobs: [Job] = []
+    @Published private(set) var jobsError: String?
+    @Published private(set) var hasLoadedJobs = false
     @Published private(set) var dockerInstalled = false
     @Published private(set) var docker: DockerState?
     @Published private(set) var dockerError: String?
@@ -253,6 +256,7 @@ final class SiteStore: ObservableObject {
             await loadPHP(force: true)
             await services
         case "section:services": await loadServices(force: true)
+        case "section:jobs": await loadJobs()
         case "section:docker": await loadDocker(force: true)
         default: await refresh()
         }
@@ -440,6 +444,57 @@ final class SiteStore: ObservableObject {
         if !succeeded && !isBusy { await loadServices(force: true) }
     }
 
+    // MARK: Jobs
+
+    /// Reads quietly: the Jobs page repeats this while it is open.
+    func loadJobs() async {
+        guard !isBusy else { return }
+        do {
+            let current = try await backend.jobs().jobs
+            // An action that started meanwhile returns newer states than this read.
+            guard !isBusy else { return }
+            if jobs != current { jobs = current }
+            if jobsError != nil { jobsError = nil }
+            hasLoadedJobs = true
+        } catch {
+            jobsError = error.localizedDescription
+        }
+    }
+
+    func saveJob(_ draft: JobDraft) async -> Bool {
+        await performJob("Saving \(draft.name)…", success: "\(draft.name) saved") {
+            try await backend.saveJob(draft)
+        }
+    }
+
+    func controlJob(_ job: Job, action: String) async {
+        let done =
+            switch action {
+            case "run": "Started \(job.name)"
+            case "remove": "\(job.name) removed · Log kept"
+            default: "\(job.name): \(action) completed"
+            }
+        _ = await performJob("\(Self.progressTitle(action)) \(job.name)…", success: done) {
+            try await backend.jobAction(name: job.name, action: action)
+        }
+    }
+
+    func readJobLog(_ job: Job) async -> Result<LogTail, Error> {
+        let backend = backend
+        do { return .success(try await backend.jobLog(name: job.name)) } catch { return .failure(error) }
+    }
+
+    private func performJob(_ message: String, success: String, action: () async throws -> JobList) async -> Bool {
+        let succeeded = await perform(message, success: success, invalidatesServices: false, reloadsSites: false) {
+            jobs = try await action().jobs
+            jobsError = nil
+            hasLoadedJobs = true
+        }
+        // A failed action may still have changed state; show what launchd reports.
+        if !succeeded { await loadJobs() }
+        return succeeded
+    }
+
     // MARK: Docker
 
     func loadDocker(force: Bool = false) async {
@@ -509,6 +564,7 @@ final class SiteStore: ObservableObject {
         case "stop": "Stopping"
         case "restart": "Restarting"
         case "remove": "Removing"
+        case "run": "Running"
         default: action.capitalized
         }
     }

@@ -80,6 +80,7 @@ for the native bridge. Use temporary configs and stub nginx/Homebrew operations 
 do not switch real sites, restart services, or install/uninstall extensions merely to
 validate the UI. PHP settings apply to FPM defaults, not php-cli.ini. Keep built-in
 modules and modules from other managers separate from uninstallable PECL packages.
+The app's Jobs page re-reads job state every few seconds while open, so `list_jobs()` must stay read-only and quick.
 Job tests never load real LaunchAgents: `tests/conftest.py` redirects the folder and blocks `launchctl`.
 Docker tests stub the `docker` CLI; never start, stop, or remove real containers to validate the UI.
 Site removal keeps a recoverable configuration backup and never removes project files

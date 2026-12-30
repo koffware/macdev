@@ -21,7 +21,7 @@ pip install -e .
 
 ## macOS desktop app
 
-The native SwiftUI app provides three areas:
+The native SwiftUI app provides these areas:
 
 - **Sites:** search, open in your browser or Finder, create, edit, rename, remove,
   and switch the PHP version of a site. Creation detects `public/` folders and
@@ -33,6 +33,9 @@ The native SwiftUI app provides three areas:
   extensions; enable/disable extensions; install and remove PECL packages.
 - **Services:** inspect Homebrew's reported states and start, stop, or restart
   listed services. nginx also supports a validated reload.
+- **Jobs:** add, edit, run, stop, and remove [background jobs](#background-jobs),
+  see their state, next run, and last exit code, and read their output.
+- **Docker:** containers, Compose projects, and images, when a Docker CLI is installed.
 
 The app reads existing configurations without a separate site database. Editing
 preserves custom nginx rules; complex configurations with multiple document roots

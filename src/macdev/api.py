@@ -7,7 +7,7 @@ import click
 
 from .config import NGINX_SERVERS_DIR
 from .docker import find_docker
-from .jobs import with_job_sync
+from .jobs import JOB_ACTIONS, with_job_sync
 from .php import get_cli_version, get_fpm_socket, get_installed_versions, get_service_names, switch_site_php
 from .site_files import LOG_KINDS, MAX_LOG_LINES
 from .sites import read_sites, site_log
@@ -165,6 +165,46 @@ def service_check_command(service):
     from .service_facts import check_service
 
     respond(lambda: check_service(service))
+
+
+@api.command("jobs")
+def jobs_command():
+    """Read background jobs and their launchd state without changing anything."""
+    from .jobs import list_jobs
+
+    respond(list_jobs)
+
+
+@api.command("job-save")
+@click.option("--name", required=True)
+@click.option("--command", required=True, help="Command line; split into words, not run by a shell.")
+@click.option("--directory", required=True)
+@click.option("--cron", help="Cron expression; without it the job is a worker that is kept running.")
+@click.option("--version", help="Fixed PHP version; without it the job follows its site.")
+@click.option("--revision", help="Replace the existing job with this revision instead of creating one.")
+def job_save_command(name, command, directory, cron, version, revision):
+    from .jobs import save_job
+
+    respond(lambda: save_job(name, command, directory, cron=cron, php=version, expected_revision=revision))
+
+
+@api.command("job-action")
+@click.option("--name", required=True)
+@click.option("--action", type=click.Choice(JOB_ACTIONS), required=True)
+def job_action_command(name, action):
+    from .jobs import job_action
+
+    respond(lambda: job_action(name, action))
+
+
+@api.command("job-log")
+@click.option("--name", required=True)
+@click.option("--lines", type=click.IntRange(1, MAX_LOG_LINES), default=40, show_default=True)
+def job_log_command(name, lines):
+    """Read the last lines a job wrote."""
+    from .jobs import job_log
+
+    respond(lambda: job_log(name, lines))
 
 
 @api.command("docker")

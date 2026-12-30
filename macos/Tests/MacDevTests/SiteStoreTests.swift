@@ -51,6 +51,19 @@ final class SiteStoreTests: XCTestCase {
                 if [ -f "$0.fpm-dead" ]; then reachable=false; fi
                 printf '{"protocol_version":1,"ok":true,"data":{"version":"%s","address":"127.0.0.1:9084","service":"php@%s","reachable":%s}}' "$5" "$5" "$reachable"
                 ;;
+              jobs)
+                state=scheduled
+                if [ -f "$0.job-stopped" ]; then state=stopped; fi
+                printf '{"protocol_version":1,"ok":true,"data":{"jobs":[{"name":"cleanup","state":"%s","cron":"0 3 * * *","config_path":"/x"}]}}' "$state"
+                ;;
+              job-save)
+                printf '%s' '{"protocol_version":1,"ok":true,"data":{"jobs":[{"name":"worker","state":"running","pid":7,"config_path":"/x"}]}}'
+                ;;
+              job-action)
+                touch "$0.job-stopped"
+                printf '%s' '{"protocol_version":1,"ok":false,"error":"launchd did not answer"}'
+                exit 1
+                ;;
               service-action)
                 touch "$0.restarted"
                 printf '%s' '{"protocol_version":1,"ok":true,"data":{"services":[{"name":"php@8.4","status":"started"}]}}'
@@ -282,6 +295,30 @@ final class SiteStoreTests: XCTestCase {
         store.showSite(try XCTUnwrap(store.sites.first { $0.domain == "a.test" }))
         XCTAssertEqual(store.selection, "a.test")
         XCTAssertEqual(store.search, "", "The chosen site is visible in the sidebar")
+    }
+
+    // MARK: Jobs
+
+    @MainActor
+    func testJobsLoadSaveAndReloadAfterFailedAction() async throws {
+        let (executable, backend) = try fixture()
+        let store = SiteStore(backend: backend)
+        XCTAssertFalse(store.hasLoadedJobs)
+        await store.loadJobs()
+        let job = try XCTUnwrap(store.jobs.first)
+        XCTAssertEqual(job.statusTitle, "Scheduled")
+
+        await store.controlJob(job, action: "stop")
+        XCTAssertEqual(store.error, "launchd did not answer")
+        XCTAssertEqual(store.jobs.first?.state, "stopped", "The state is read again after a failure")
+
+        var draft = JobDraft()
+        draft.name = "worker"
+        let saved = await store.saveJob(draft)
+        XCTAssertTrue(saved)
+        XCTAssertNil(store.error)
+        XCTAssertEqual(store.jobs.map(\.name), ["worker"])
+        XCTAssertEqual(try calls(executable, command: "snapshot"), [], "Jobs do not re-read sites")
     }
 
     // MARK: PHP switch

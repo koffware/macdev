@@ -1,5 +1,6 @@
 """Tests for macdev.jobs, against a stand-in for launchd."""
 
+import json
 import plistlib
 import subprocess
 from pathlib import Path
@@ -253,3 +254,61 @@ def test_unreadable_job_is_listed_not_fatal(project, launchd):
     result = run("list")
     assert result.exit_code == 0
     assert "broken" in result.output
+
+
+def call_api(*arguments):
+    result = CliRunner().invoke(api, list(arguments))
+    return json.loads(result.output)
+
+
+def save(project, name="cleanup", command="bin/console app:clean 'a b'", *options):
+    return call_api("job-save", "--name", name, "--command", command, "--directory", str(project), *options)
+
+
+def test_api_creates_lists_and_edits(project, launchd):
+    assert call_api("jobs")["data"] == {"jobs": []}
+    job = save(project, "cleanup", "bin/console app:clean 'a b'", "--cron", "0 3 * * *")["data"]["jobs"][0]
+    assert job["state"] == "scheduled"
+    assert job["command"] == "php bin/console app:clean 'a b'"
+    assert job["next_run"].endswith("Z")
+    assert job["follows_site"] is True
+    assert job["log"]["exists"] is False
+
+    # Saving what the editor shows must not change the job, and a stopped job stays stopped.
+    before = plistlib.loads(Path(job["config_path"]).read_bytes())
+    same = save(project, "cleanup", job["command"], "--cron", job["cron"], "--revision", job["revision"])
+    assert same["ok"], same
+    assert plistlib.loads(Path(job["config_path"]).read_bytes()) == before
+    stopped = call_api("job-action", "--name", "cleanup", "--action", "stop")["data"]["jobs"][0]
+    assert (stopped["state"], stopped["next_run"]) == ("stopped", None)
+    edited = save(project, "cleanup", "bin/task", "--revision", stopped["revision"])["data"]["jobs"][0]
+    assert (edited["state"], edited["cron"]) == ("stopped", None)
+    assert edited["command"].endswith("/bin/task")
+    assert not launchd.loaded
+
+
+def test_api_rejects_stale_duplicate_and_shell_syntax(project, launchd):
+    revision = save(project)["data"]["jobs"][0]["revision"]
+    assert "already exists" in save(project)["error"]
+    call_api("job-action", "--name", "cleanup", "--action", "stop")
+    assert "changed since it was opened" in save(project, "cleanup", "bin/task", "--revision", revision)["error"]
+    assert "needs a shell" in save(project, "b", "bin/task && bin/task")["error"]
+    assert "Check the quotes" in save(project, "b", "bin/task 'x")["error"]
+    assert jobs.job_names() == ["cleanup"]
+
+
+def test_api_reads_log_and_removes(project, launchd):
+    save(project)
+    assert call_api("job-log", "--name", "cleanup")["data"]["exists"] is False
+    jobs.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    (jobs.LOG_DIR / "cleanup.log").write_text("one\ntwo\nthree\n")
+    assert call_api("job-log", "--name", "cleanup", "--lines", "2")["data"]["lines"] == ["two", "three"]
+    assert call_api("job-action", "--name", "cleanup", "--action", "remove")["data"] == {"jobs": []}
+
+
+def test_api_describes_unreadable_job(project, launchd):
+    jobs.LAUNCH_AGENTS.mkdir(parents=True)
+    (jobs.LAUNCH_AGENTS / "dev.macdev.job.broken.plist").write_text("nope")
+    job = call_api("jobs")["data"]["jobs"][0]
+    assert job["state"] == "unreadable"
+    assert job["error"]

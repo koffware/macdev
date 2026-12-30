@@ -6,6 +6,7 @@ private enum WorkspaceSection: String, CaseIterable {
     case sites = "Sites"
     case php = "PHP"
     case services = "Services"
+    case jobs = "Jobs"
     case docker = "Docker"
 }
 
@@ -16,6 +17,8 @@ struct SitesView: View {
     @State private var lastSiteID: String?
     @State private var serviceSelection: String? = "all"
     @State private var serviceSearch = ""
+    @State private var addingJob = false
+    @State private var jobSelection: String? = JobSelection.overview
     @State private var dockerSelection: String? = DockerSelection.overview
     @State private var groupPrompt: GroupPrompt?
     @State private var groupName = ""
@@ -24,6 +27,7 @@ struct SitesView: View {
         switch store.selection {
         case "section:php": .php
         case "section:services": .services
+        case "section:jobs": .jobs
         case "section:docker": .docker
         default: .sites
         }
@@ -49,6 +53,7 @@ struct SitesView: View {
                     store.selection = store.sites.first { $0.id == lastSiteID }?.id ?? store.sites.first?.id
                 case .php: store.selection = "section:php"
                 case .services: store.selection = "section:services"
+                case .jobs: store.selection = "section:jobs"
                 case .docker: store.selection = "section:docker"
                 }
             })
@@ -69,6 +74,8 @@ struct SitesView: View {
                     case .php: PHPView(store: store)
                     case .services:
                         ServicesView(store: store, selection: serviceSelection) { serviceSelection = $0 }
+                    case .jobs:
+                        JobsView(store: store, selection: $jobSelection) { addingJob = true }
                     case .docker:
                         DockerView(store: store, selection: dockerSelection) { dockerSelection = $0 }
                     }
@@ -143,6 +150,16 @@ struct SitesView: View {
                         .disabled(!canAddSite).help("Add Site (⌘N)")
                     }
                 }
+                if section == .jobs {
+                    ToolbarItem(placement: .navigation) {
+                        Button {
+                            addingJob = true
+                        } label: {
+                            Label("Add Job", systemImage: "plus")
+                        }
+                        .disabled(store.isBusy).help("Add Job")
+                    }
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         Task { await store.refreshCurrentSection() }
@@ -170,6 +187,7 @@ struct SitesView: View {
         .animation(.snappy(duration: 0.3), value: store.phpSwitch)
         .focusedSceneValue(\.addSite, canAddSite ? { addingSite = true } : nil)
         .sheet(isPresented: $addingSite) { SiteEditor(store: store, site: nil) }
+        .sheet(isPresented: $addingJob) { JobEditor(store: store, job: nil) { jobSelection = $0 } }
         .alert(
             groupPrompt?.title ?? "",
             isPresented: Binding(get: { groupPrompt != nil }, set: { if !$0 { groupPrompt = nil } })
@@ -293,6 +311,8 @@ struct SitesView: View {
             }
             .listStyle(.sidebar)
             .searchable(text: $serviceSearch, placement: .sidebar, prompt: "Search services")
+        case .jobs:
+            JobsSidebar(store: store, selection: $jobSelection)
         case .docker:
             DockerSidebar(store: store, selection: $dockerSelection)
         }
