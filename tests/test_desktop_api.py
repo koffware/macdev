@@ -1,7 +1,10 @@
 """Desktop protocol and real config edits, with all machine operations stubbed."""
 
 import json
+import socket
 import subprocess
+import tempfile
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -9,7 +12,7 @@ from click.testing import CliRunner
 
 from macdev.api import api
 from macdev.cli import cli
-from macdev.php import change_site_socket
+from macdev.php import change_site_socket, fpm_accepts
 from macdev.sites import read_sites
 
 
@@ -32,6 +35,9 @@ def site(tmp_path, monkeypatch):
     monkeypatch.setattr("macdev.php.get_fpm_socket", sockets.get)
     monkeypatch.setattr("macdev.api.get_service_names", lambda versions: {v: f"php@{v}" for v in versions})
     monkeypatch.setattr("macdev.api.get_cli_version", lambda: "8.4")
+    monkeypatch.setattr("macdev.php.get_service_name", lambda version: f"php@{version}")
+    # No real PHP-FPM is contacted; tests that need an unreachable FPM override this.
+    monkeypatch.setattr("macdev.php.fpm_accepts", lambda address, timeout=1.0: True)
     return conf
 
 
@@ -86,6 +92,106 @@ def test_failed_switch_restores_exact_original_and_reports_json(site, failure):
     response = json.loads(result.output)
     assert response["ok"] is False
     assert "restored on disk" in response["error"]
+    assert site.read_bytes() == original
+
+
+def test_failed_reload_restores_without_reloading_again(site):
+    with mock.patch("macdev.nginx.validate_and_reload", side_effect=RuntimeError("bad config")) as reload:
+        result = CliRunner().invoke(api, ["switch-php", "--site", "app.test", "--version", "8.4"])
+    assert result.exit_code == 1
+    reload.assert_called_once()
+
+
+def test_switch_refuses_unreachable_fpm_before_editing(site, monkeypatch):
+    original = site.read_bytes()
+    monkeypatch.setattr("macdev.php.fpm_accepts", lambda address, timeout=1.0: False)
+    with mock.patch("macdev.nginx.validate_and_reload") as reload:
+        result = CliRunner().invoke(api, ["switch-php", "--site", "app.test", "--version", "8.4"])
+    assert result.exit_code == 1
+    error = json.loads(result.output)["error"]
+    assert "PHP 8.4 FPM is not accepting connections at /tmp/php84.sock" in error
+    assert "The site was not changed" in error
+    reload.assert_not_called()
+    assert site.read_bytes() == original
+
+
+def test_fpm_lost_after_reload_switches_nginx_back(site, monkeypatch):
+    original = site.read_bytes()
+    answers = iter([True])  # answers before the switch, then never again
+    monkeypatch.setattr("macdev.php.fpm_accepts", lambda address, timeout=1.0: next(answers, False))
+    monkeypatch.setattr("macdev.php.time.sleep", lambda seconds: None)
+    with mock.patch("macdev.nginx.validate_and_reload") as reload:
+        result = CliRunner().invoke(api, ["switch-php", "--site", "app.test", "--version", "8.4"])
+    assert result.exit_code == 1
+    error = json.loads(result.output)["error"]
+    assert "stopped accepting connections at /tmp/php84.sock" in error
+    assert "restored on disk" in error
+    assert site.read_bytes() == original
+    # Once for the new address, once more so nginx loads the restored one.
+    assert reload.call_count == 2
+
+
+def test_fpm_status_reports_address_and_reachability(site, monkeypatch):
+    monkeypatch.setattr("macdev.php.fpm_accepts", lambda address, timeout=1.0: address == "127.0.0.1:9082")
+    for version, reachable in [("8.2", True), ("8.4", False)]:
+        result = CliRunner().invoke(api, ["php-fpm-status", "--version", version])
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.output)["data"]
+        assert data["reachable"] is reachable
+        assert data["service"] == f"php@{version}"
+    assert data["address"] == "/tmp/php84.sock"
+    result = CliRunner().invoke(api, ["php-fpm-status", "--version", "9.9"])
+    assert "not installed" in json.loads(result.output)["error"]
+
+
+def test_fpm_probe_connects_to_tcp_and_unix_listeners():
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = server.getsockname()[1]
+        assert fpm_accepts(f"127.0.0.1:{port}")
+        assert fpm_accepts(str(port))  # 'listen = 9000' form
+        assert fpm_accepts(f"0.0.0.0:{port}")
+    assert not fpm_accepts(f"127.0.0.1:{port}", timeout=0.2)
+    # A short directory: unix socket paths are limited to 104 bytes on macOS.
+    with tempfile.TemporaryDirectory(prefix="md", dir="/tmp") as directory:
+        path = Path(directory) / "fpm.sock"
+        assert not fpm_accepts(str(path))
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(str(path))
+            server.listen()
+            assert fpm_accepts(str(path))
+            assert fpm_accepts(f"unix:{path}")
+    assert not fpm_accepts("not-an-address")
+
+
+def test_cli_restarts_unreachable_fpm_once_then_switches(site, monkeypatch):
+    restarted = []
+    monkeypatch.setattr("macdev.php.fpm_accepts", lambda address, timeout=1.0: bool(restarted))
+    monkeypatch.setattr("macdev.php.time.sleep", lambda seconds: None)
+    with (
+        mock.patch("macdev.cli.check_requirements"),
+        mock.patch("macdev.services.service_action", side_effect=lambda *args: restarted.append(args)),
+        mock.patch("macdev.nginx.validate_and_reload"),
+    ):
+        result = CliRunner().invoke(cli, ["php", "switch", "8.4", "--domain", "app.test"])
+    assert result.exit_code == 0, result.output
+    assert restarted == [("php@8.4", "restart")]
+    assert "fastcgi_pass unix:/tmp/php84.sock;" in site.read_text()
+
+
+def test_cli_leaves_site_alone_when_restart_does_not_help(site, monkeypatch):
+    original = site.read_bytes()
+    monkeypatch.setattr("macdev.php.fpm_accepts", lambda address, timeout=1.0: False)
+    monkeypatch.setattr("macdev.php.wait_for_fpm", lambda address, seconds: False)
+    with (
+        mock.patch("macdev.cli.check_requirements"),
+        mock.patch("macdev.services.service_action") as restart,
+        mock.patch("macdev.nginx.validate_and_reload") as reload,
+    ):
+        result = CliRunner().invoke(cli, ["php", "switch", "8.4", "--domain", "app.test"])
+    assert result.exit_code != 0
+    assert "did not help. No site was changed." in result.output
+    restart.assert_called_once_with("php@8.4", "restart")
+    reload.assert_not_called()
     assert site.read_bytes() == original
 
 

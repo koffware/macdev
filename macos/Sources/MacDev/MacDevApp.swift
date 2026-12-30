@@ -47,8 +47,8 @@ private struct WorkspaceCommands: Commands {
             Button("Refresh") { Task { await store.refreshCurrentSection() } }
                 .keyboardShortcut("r")
                 .disabled(
-                    store.isStarting || store.isBusy || store.isLoadingPHP || store.isLoadingServices
-                        || store.isLoadingDocker)
+                    store.isStarting || store.isBusy || store.phpSwitch != nil || store.isLoadingPHP
+                        || store.isLoadingServices || store.isLoadingDocker)
         }
     }
 }

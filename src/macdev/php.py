@@ -1,8 +1,10 @@
 """PHP version management — shared logic and CLI commands."""
 
 import re
+import socket as net
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import click
@@ -189,6 +191,73 @@ def get_fpm_socket(version: str) -> str | None:
     return None
 
 
+# How long a restarted PHP-FPM gets to bind its listen address before MacDev gives up.
+FPM_START_TIMEOUT = 5.0
+
+
+def _tcp_target(address: str) -> tuple[str, int]:
+    """'127.0.0.1:9082' / '[::1]:9082' / '9082' → a host and port to connect to."""
+    host, _, port = address.rpartition(":")
+    host = host.strip("[]")
+    # 'listen = 9000' and wildcard hosts bind every interface; loopback reaches them.
+    if host in {"", "*", "0.0.0.0"}:  # noqa: S104 - parsed from www.conf, never bound
+        host = "127.0.0.1"
+    elif host == "::":
+        host = "::1"
+    return host, int(port)
+
+
+def fpm_accepts(address: str, timeout: float = 1.0) -> bool:
+    """Whether a process accepts connections at an FPM listen ADDRESS (TCP or unix socket).
+
+    Only connects and closes; no FastCGI request is sent.
+    """
+    target = address.removeprefix("unix:")
+    try:
+        if target.startswith("/"):
+            with net.socket(net.AF_UNIX, net.SOCK_STREAM) as connection:
+                connection.settimeout(timeout)
+                connection.connect(target)
+        else:
+            with net.create_connection(_tcp_target(target), timeout=timeout):
+                pass
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def wait_for_fpm(address: str, seconds: float, interval: float = 0.2) -> bool:
+    """Probe ADDRESS until it accepts connections or SECONDS pass."""
+    deadline = time.monotonic() + seconds
+    while not fpm_accepts(address):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
+    return True
+
+
+def fpm_status(version: str, wait: float = 0.0) -> dict:
+    """The FPM address www.conf names for VERSION and whether it accepts connections there."""
+    if version not in get_installed_versions():
+        raise ValueError(f"PHP {version} is not installed.")
+    address = get_fpm_socket(version)
+    if not address:
+        raise ValueError(f"Could not determine the FPM socket for PHP {version}.")
+    return {
+        "version": version,
+        "address": address,
+        "service": get_service_name(version),
+        "reachable": wait_for_fpm(address, wait),
+    }
+
+
+def _fpm_unreachable(version: str, address: str) -> str:
+    return (
+        f"PHP {version} FPM is not accepting connections at {address}. "
+        "Its service may be stopped, or running with an older configuration until it is restarted."
+    )
+
+
 def get_extra_modules(version: str) -> list[str]:
     """Return modules enabled for VERSION that are not in the default Homebrew set."""
     binary = _php_binary(version)
@@ -296,9 +365,11 @@ def php_switch(version: str, domain: str | None, all_vhosts: bool):
         sys.exit(1)
 
     if all_vhosts:
+        _ensure_fpm(version, socket)
         _switch_all_vhosts(socket)
     elif domain:
-        _switch_vhost(domain, socket)
+        _ensure_fpm(version, socket)
+        _switch_vhost(domain, version, socket)
     else:
         detected = _domain_for_cwd()
         if detected is None:
@@ -308,12 +379,32 @@ def php_switch(version: str, domain: str | None, all_vhosts: bool):
             )
             sys.exit(1)
         console.print(f"[dim]Detected vhost: {detected}[/dim]")
-        _switch_vhost(detected, socket)
+        _ensure_fpm(version, socket)
+        _switch_vhost(detected, version, socket)
 
 
-def _switch_vhost(domain: str, socket: str):
+def _ensure_fpm(version: str, socket: str) -> None:
+    """Restart VERSION's FPM once when it does not answer at SOCKET; fail before any site changes."""
+    from .services import service_action  # local import keeps the CLI import graph small
+
+    if fpm_accepts(socket):
+        return
+    service = get_service_name(version)
+    console.print(f"[yellow]PHP {version} FPM is not answering at {socket}; restarting {service}…[/yellow]")
     try:
-        changed = change_site_socket(domain, socket)
+        service_action(service, "restart")
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise click.ClickException(f"{exc}\nNo site was changed.") from exc
+    if not wait_for_fpm(socket, FPM_START_TIMEOUT):
+        raise click.ClickException(
+            f"{_fpm_unreachable(version, socket)} Restarting {service} did not help. No site was changed."
+        )
+    console.print(f"[green]PHP {version} FPM is answering at {socket}.[/green]")
+
+
+def _switch_vhost(domain: str, version: str, socket: str):
+    try:
+        changed = change_site_socket(domain, socket, verify=lambda: _require_fpm(version, socket))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         raise click.ClickException(str(exc)) from exc
     if changed:
@@ -330,11 +421,23 @@ def switch_site_php(site_id: str, version: str) -> bool:
     socket = get_fpm_socket(version)
     if not socket:
         raise ValueError(f"Could not determine the FPM socket for PHP {version}.")
-    return change_site_socket(site_id, socket)
+    if not fpm_accepts(socket):
+        raise RuntimeError(f"{_fpm_unreachable(version, socket)} The site was not changed.")
+    return change_site_socket(site_id, socket, verify=lambda: _require_fpm(version, socket))
 
 
-def change_site_socket(site_id: str, socket: str) -> bool:
-    """Apply one config change, restoring its bytes if validation/reload fails."""
+def _require_fpm(version: str, socket: str) -> None:
+    """Post-reload check: nginx now points at SOCKET, so FPM must still answer there."""
+    if not wait_for_fpm(socket, 1.0):
+        raise RuntimeError(f"PHP {version} FPM stopped accepting connections at {socket} after nginx switched to it.")
+
+
+def change_site_socket(site_id: str, socket: str, verify=None) -> bool:
+    """Apply one config change, restoring its bytes if validation/reload or VERIFY fails.
+
+    When nginx already reloaded the new address and a later step fails, the restored
+    configuration is reloaded too, so nginx goes back to the previous FPM.
+    """
     from .nginx import validate_and_reload
     from .transactions import apply_changes, revision
 
@@ -360,7 +463,20 @@ def change_site_socket(site_id: str, socket: str) -> bool:
         raise ValueError("This site has no PHP fastcgi_pass directive.")
     if updated == original:
         return False
-    apply_changes({conf: updated}, validate_and_reload, expected={conf: revision(original)})
+    reloaded = False
+
+    def validate():
+        nonlocal reloaded
+        validate_and_reload()
+        reloaded = True
+        if verify:
+            verify()
+
+    def recover():
+        if reloaded:
+            validate_and_reload()
+
+    apply_changes({conf: updated}, validate, expected={conf: revision(original)}, recover=recover)
     return True
 
 

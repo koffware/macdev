@@ -13,8 +13,14 @@ public struct Backend: Sendable {
         try await request(["snapshot"])
     }
 
+    /// Refuses when PHP-FPM does not answer, and restores the site if it stops answering after nginx reloads.
     public func switchPHP(siteID: String, version: String) async throws -> PHPChange {
         try await request(["switch-php", "--site", siteID, "--version", version])
+    }
+
+    /// Probes VERSION's FPM address, retrying for up to WAIT seconds; it only connects, never sends a request.
+    public func fpmStatus(version: String, wait: Int = 0) async throws -> FPMStatus {
+        try await request(["php-fpm-status", "--version", version, "--wait", String(wait)])
     }
 
     public func saveSite(
@@ -39,7 +45,11 @@ public struct Backend: Sendable {
     public func services() async throws -> ServiceList { try await request(["services"]) }
 
     public func serviceAction(_ service: Service, action: String) async throws -> ServiceList {
-        try await request(["service-action", "--service", service.name, "--action", action])
+        try await serviceAction(name: service.name, action: action)
+    }
+
+    public func serviceAction(name: String, action: String) async throws -> ServiceList {
+        try await request(["service-action", "--service", name, "--action", action])
     }
 
     public func serviceDetails(name: String) async throws -> ServiceDetails {

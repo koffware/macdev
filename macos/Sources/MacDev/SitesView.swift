@@ -35,7 +35,7 @@ struct SitesView: View {
     }
 
     private var canAddSite: Bool {
-        !store.isBusy && store.hasLoaded && !store.phpVersions.isEmpty
+        !store.isBusy && store.phpSwitch == nil && store.hasLoaded && !store.phpVersions.isEmpty
     }
 
     private var workspaceSelection: Binding<WorkspaceSection> {
@@ -160,6 +160,14 @@ struct SitesView: View {
         .navigationSplitViewStyle(.balanced)
         .toolbarBackground(.hidden, for: .windowToolbar)
         .toolbar(removing: .sidebarToggle)
+        // The PHP switch dialog blocks the whole window, toolbar included, until it is closed.
+        .disabled(store.phpSwitch != nil)
+        .overlay {
+            if let progress = store.phpSwitch {
+                PHPSwitchModal(progress: progress) { store.dismissPHPSwitch() }
+            }
+        }
+        .animation(.snappy(duration: 0.3), value: store.phpSwitch)
         .focusedSceneValue(\.addSite, canAddSite ? { addingSite = true } : nil)
         .sheet(isPresented: $addingSite) { SiteEditor(store: store, site: nil) }
         .alert(
@@ -408,7 +416,7 @@ private struct SiteDetailView: View {
                             }
                             Spacer(minLength: 0)
                             ContextHelp(
-                                "Changes this site’s FPM address and reloads nginx after a configuration check. The selected PHP service must already be running."
+                                "Checks that the selected PHP-FPM accepts connections, restarting its service once if it does not. Then changes this site’s FPM address and reloads nginx after a configuration check. If PHP stops answering, the previous address is restored."
                             )
                         }
                         requirementRow

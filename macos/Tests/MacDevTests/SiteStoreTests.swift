@@ -45,6 +45,23 @@ final class SiteStoreTests: XCTestCase {
                 touch "$0.changed"
                 printf '%s' '{"protocol_version":1,"ok":true,"data":{"changed":true}}'
                 ;;
+              php-fpm-status)
+                reachable=true
+                if [ -f "$0.fpm-down" ] && [ ! -f "$0.restarted" ]; then reachable=false; fi
+                if [ -f "$0.fpm-dead" ]; then reachable=false; fi
+                printf '{"protocol_version":1,"ok":true,"data":{"version":"%s","address":"127.0.0.1:9084","service":"php@%s","reachable":%s}}' "$5" "$5" "$reachable"
+                ;;
+              service-action)
+                touch "$0.restarted"
+                printf '%s' '{"protocol_version":1,"ok":true,"data":{"services":[{"name":"php@8.4","status":"started"}]}}'
+                ;;
+              switch-php)
+                if [ -f "$0.fail-switch" ]; then
+                  printf '%s' '{"protocol_version":1,"ok":false,"error":"PHP 8.4 FPM stopped accepting connections"}'
+                  exit 1
+                fi
+                printf '%s' '{"protocol_version":1,"ok":true,"data":{"changed":true}}'
+                ;;
             esac
             """#
         try script.write(to: executable, atomically: true, encoding: .utf8)
@@ -265,5 +282,97 @@ final class SiteStoreTests: XCTestCase {
         store.showSite(try XCTUnwrap(store.sites.first { $0.domain == "a.test" }))
         XCTAssertEqual(store.selection, "a.test")
         XCTAssertEqual(store.search, "", "The chosen site is visible in the sidebar")
+    }
+
+    // MARK: PHP switch
+
+    @MainActor
+    private func switchingStore() throws -> (URL, SiteStore, Site) {
+        let (executable, backend) = try fixture()
+        let site: [String: Any] = [
+            "id": "app.test", "domain": "app.test", "root": "/p", "config_path": "/n/app.test.conf",
+            "can_switch_php": true, "php_version": "8.2", "fpm": "127.0.0.1:9082",
+        ]
+        let data = try JSONSerialization.data(withJSONObject: [
+            "protocol_version": 1, "ok": true,
+            "data": ["sites": [site], "php_versions": ["8.4", "8.2"]],
+        ])
+        let siteData = try JSONSerialization.data(withJSONObject: site)
+        try data.write(to: URL(fileURLWithPath: marker(executable, "snapshot")))
+        let store = SiteStore(backend: backend)
+        store.switchStepPause = .zero
+        return (executable, store, try JSONDecoder().decode(Site.self, from: siteData))
+    }
+
+    @MainActor
+    func testSwitchSkipsRestartWhenPHPAnswersFirstTime() async throws {
+        let (executable, store, site) = try switchingStore()
+        await store.switchPHP(site: site, version: "8.4")
+        let progress = try XCTUnwrap(store.phpSwitch)
+        XCTAssertEqual(progress.outcome, .switched)
+        XCTAssertEqual(progress.states[.knock], .done)
+        XCTAssertEqual(progress.states[.wake], .skipped)
+        XCTAssertEqual(progress.states[.recheck], .skipped)
+        XCTAssertEqual(progress.states[.rewire], .done)
+        XCTAssertEqual(progress.address, "127.0.0.1:9084")
+        XCTAssertEqual(try calls(executable, command: "service-action"), [])
+        XCTAssertEqual(try calls(executable, command: "switch-php"), ["switch-php app.test"])
+        XCTAssertFalse(store.isBusy)
+    }
+
+    @MainActor
+    func testSwitchRestartsSilentPHPOnceThenSwitches() async throws {
+        let (executable, store, site) = try switchingStore()
+        try Data().write(to: URL(fileURLWithPath: marker(executable, "fpm-down")))
+        await store.switchPHP(site: site, version: "8.4")
+        let progress = try XCTUnwrap(store.phpSwitch)
+        XCTAssertEqual(progress.outcome, .switched)
+        XCTAssertEqual(progress.states[.knock], .warning)
+        XCTAssertEqual(progress.states[.wake], .done)
+        XCTAssertEqual(progress.states[.recheck], .done)
+        XCTAssertEqual(try calls(executable, command: "service-action"), ["service-action php@8.4"])
+        XCTAssertEqual(try calls(executable, command: "php-fpm-status").count, 2)
+        XCTAssertEqual(store.services.first?.name, "php@8.4", "The restart's service list is kept")
+        XCTAssertTrue(progress.subheadline.contains("wake-up restart"))
+    }
+
+    @MainActor
+    func testSwitchNeverTouchesSiteWhenRestartDoesNotHelp() async throws {
+        let (executable, store, site) = try switchingStore()
+        try Data().write(to: URL(fileURLWithPath: marker(executable, "fpm-dead")))
+        await store.switchPHP(site: site, version: "8.4")
+        let progress = try XCTUnwrap(store.phpSwitch)
+        guard case .failed(let message) = progress.outcome else {
+            XCTFail("Expected a failure")
+            return
+        }
+        XCTAssertTrue(message.contains("still isn’t accepting connections at 127.0.0.1:9084"))
+        XCTAssertEqual(progress.states[.recheck], .failed)
+        XCTAssertEqual(progress.states[.rewire], .skipped)
+        XCTAssertFalse(progress.failedWhileRewiring)
+        XCTAssertEqual(progress.headline, "app.test stays on PHP 8.2")
+        XCTAssertEqual(try calls(executable, command: "service-action").count, 1, "Restarts only once")
+        XCTAssertEqual(try calls(executable, command: "switch-php"), [])
+    }
+
+    @MainActor
+    func testFailedRewireReportsSwitchBack() async throws {
+        let (executable, store, site) = try switchingStore()
+        try fail(executable, operation: "switch")
+        await store.switchPHP(site: site, version: "8.4")
+        let progress = try XCTUnwrap(store.phpSwitch)
+        XCTAssertEqual(progress.outcome, .failed("PHP 8.4 FPM stopped accepting connections"))
+        XCTAssertTrue(progress.failedWhileRewiring)
+        XCTAssertEqual(progress.detail(of: .rewire), "Put the old cable back: app.test uses PHP 8.2 again")
+        XCTAssertEqual(try calls(executable, command: "snapshot").count, 1, "Sites are re-read after a failure")
+    }
+
+    @MainActor
+    func testSuccessfulSwitchResultClearsItself() async throws {
+        let (_, store, site) = try switchingStore()
+        store.switchSuccessLinger = .milliseconds(20)
+        await store.switchPHP(site: site, version: "8.4")
+        XCTAssertNotNil(store.phpSwitch)
+        try await waitUntil { store.phpSwitch == nil }
     }
 }

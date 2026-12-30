@@ -64,10 +64,12 @@ In the app, choose the Python interpreter in **MacDev → Settings** if needed.
 The app sets up Homebrew's executable paths when launched from Finder. Work runs
 in the background, and failures appear in the window.
 
-Changing a site's PHP updates its FPM address and tests/reloads nginx. The
-selected PHP-FPM service must already be running; start it from Services if
-needed. Bulk CLI switching retains its existing behavior. Certificate labels
-indicate configuration only, not validity or site health.
+Changing a site's PHP first checks that the selected PHP-FPM accepts connections,
+restarting its service once if it does not, then updates the site's FPM address
+and tests/reloads nginx. The site is left unchanged if PHP still does not answer,
+and its previous address is restored if PHP stops answering after the reload.
+Bulk CLI switching (`--all`) makes the same check once before changing any site.
+Certificate labels indicate configuration only, not validity or site health.
 
 PHP settings are saved in that version's `conf.d/zzzz-macdev.ini`, preserving its
 main `php.ini` and unrelated settings. The editor targets FPM rather than

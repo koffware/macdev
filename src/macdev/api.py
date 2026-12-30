@@ -61,6 +61,22 @@ def switch_php_command(site: str, version: str):
     respond(lambda: {"changed": switch_site_php(site, version)})
 
 
+@api.command("php-fpm-status")
+@click.option("--version", required=True)
+@click.option(
+    "--wait",
+    type=click.FloatRange(0, 15),
+    default=0,
+    show_default=True,
+    help="Seconds to keep probing until FPM accepts connections.",
+)
+def php_fpm_status_command(version: str, wait: float):
+    """Report whether a PHP version's FPM accepts connections at its configured address."""
+    from .php import fpm_status
+
+    respond(lambda: fpm_status(version, wait))
+
+
 @api.command("create-site")
 @click.option("--domain", required=True)
 @click.option("--root", required=True)

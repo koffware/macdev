@@ -179,6 +179,15 @@ public struct PHPChange: Decodable, Sendable {
     public let warning: String?
 }
 
+/// Whether a PHP version's FPM accepts connections at the address its www.conf names.
+public struct FPMStatus: Decodable, Sendable {
+    public let version: String
+    public let address: String
+    /// Homebrew service name, e.g. "php@8.4" or "php" for the head formula.
+    public let service: String
+    public let reachable: Bool
+}
+
 public struct MutationResult: Decodable, Sendable {
     public let id: String?
     public let changed: Bool?

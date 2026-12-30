@@ -48,10 +48,17 @@ final class SiteStore: ObservableObject {
         }
     }
     @Published private(set) var lastBackupPath: String?
+    /// The PHP switch shown in the window-wide dialog; a successful one closes itself after `switchSuccessLinger`.
+    @Published private(set) var phpSwitch: PHPSwitchProgress?
+    /// Minimum time each switch step stays on screen. Tests set it to zero.
+    var switchStepPause: Duration = .milliseconds(450)
+    var switchSuccessLinger: Duration = .seconds(3)
     @Published private(set) var isStarting = true
     @Published private(set) var startupStatus = "Reading sites and installed PHP versions…"
 
     private static let groupsKey = "siteGroups"
+    /// How long a restarted PHP-FPM gets to bind its address before the switch gives up.
+    private static let fpmStartSeconds = 5
     private let defaults: UserDefaults
     private let sourceDirectory: URL
     private let backendOverride: Backend?
@@ -585,26 +592,84 @@ final class SiteStore: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
+    /// Check that the new PHP-FPM answers (restarting its service once if not), then switch the site.
+    /// Nothing changes for the site unless PHP answers; the backend restores nginx if it stops answering.
     func switchPHP(site: Site, version: String) async {
         guard !isBusy else { return }
         isBusy = true
         error = nil
         warning = nil
-        status = "Switching \(site.domain) to PHP \(version)…"
         defer { isBusy = false }
-        do {
-            let result = try await backend.switchPHP(siteID: site.id, version: version)
-            status =
-                result.changed ? "\(site.domain) now uses PHP \(version)" : "\(site.domain) already uses PHP \(version)"
-        } catch {
-            self.error = error.localizedDescription
-            status = "PHP change failed"
+        var progress = PHPSwitchProgress(site: site, toVersion: version)
+        func begin(_ step: PHPSwitchProgress.Step) {
+            progress.start(step)
+            phpSwitch = progress
+            status = progress.headline
         }
+        var restarted = false
+        do {
+            begin(.knock)
+            let first = try await paced { try await backend.fpmStatus(version: version) }
+            progress.address = first.address
+            progress.service = first.service
+            if first.reachable {
+                progress.mark(.knock, .done)
+                progress.mark(.wake, .skipped)
+                progress.mark(.recheck, .skipped)
+            } else {
+                progress.mark(.knock, .warning)
+                begin(.wake)
+                restarted = true
+                let result = try await paced { try await backend.serviceAction(name: first.service, action: "restart") }
+                services = result.services
+                hasLoadedServices = true
+                warning = result.warning
+                progress.mark(.wake, .done)
+                begin(.recheck)
+                let second = try await paced {
+                    try await backend.fpmStatus(version: version, wait: Self.fpmStartSeconds)
+                }
+                guard second.reachable else {
+                    throw BackendError.message(
+                        "PHP \(version) still isn’t accepting connections at \(second.address) after restarting "
+                            + "\(second.service). Its log under Services usually says why.")
+                }
+                progress.mark(.recheck, .done)
+            }
+            begin(.rewire)
+            _ = try await paced { try await backend.switchPHP(siteID: site.id, version: version) }
+            progress.succeed()
+            status = progress.headline
+        } catch {
+            progress.fail(error.localizedDescription)
+            status = "PHP change failed: \(progress.headline)"
+        }
+        phpSwitch = progress
         // Refresh even on failure: disk state may have been restored by the backend.
         do { try await loadSnapshot() } catch {
-            self.error = [self.error, "Could not refresh sites: \(error.localizedDescription)"].compactMap { $0 }
-                .joined(separator: "\n")
+            self.error = "Could not refresh sites: \(error.localizedDescription)"
         }
+        // A restart, even a failed one, changes what Homebrew reports.
+        if restarted, case .failed = progress.outcome { await loadServices(force: true) }
+        if progress.outcome == .switched { dismissPHPSwitch(progress.id, after: switchSuccessLinger) }
+    }
+
+    func dismissPHPSwitch() { phpSwitch = nil }
+
+    private func dismissPHPSwitch(_ id: UUID, after delay: Duration) {
+        Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            if self?.phpSwitch?.id == id { self?.phpSwitch = nil }
+        }
+    }
+
+    /// Runs one switch step, keeping it on screen for at least `switchStepPause` so fast steps still read.
+    private func paced<Value>(_ operation: () async throws -> Value) async throws -> Value {
+        let started = ContinuousClock.now
+        let value = try await operation()
+        let remaining = switchStepPause - (ContinuousClock.now - started)
+        if remaining > .zero { try? await Task.sleep(for: remaining) }
+        return value
     }
 
     func saveInterpreter(_ path: String) async {
