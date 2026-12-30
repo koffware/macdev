@@ -71,7 +71,7 @@ macdev job list | run | restart | stop | start | logs | remove
 - **`nginx.py`** — runs `nginx -t` before every reload to prevent broken configs from being applied
 - **`utils.py`** — shared `console`/`err_console` (Rich), `run()` helper that prints commands before executing, and `brew_service_action()`
 - **`macos/`** — Swift package containing the native SwiftUI app and `MacDevCore` backend bridge; subprocess work runs off the UI thread
-- **`scripts/build_macos_app.py`** — builds a local ad-hoc-signed `build/MacDev.app`, bundling Python source while retaining an external Python interpreter
+- **`scripts/build_macos_app.py`** — builds a local ad-hoc-signed `build/MacDev.app`, bundling Python source while retaining an external Python interpreter; `--install` also replaces `/Applications/MacDev.app`
 
 ### Desktop validation
 

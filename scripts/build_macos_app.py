@@ -14,6 +14,8 @@ from pathlib import Path
 
 # Keep in sync with `platforms` in macos/Package.swift.
 MINIMUM_MACOS = "14.0"
+BUNDLE_ID = "local.macdev.desktop"
+INSTALLED_APP = Path("/Applications/MacDev.app")
 
 
 def build_icon(source: Path, destination: Path):
@@ -50,7 +52,42 @@ def build_icon(source: Path, destination: Path):
         destination.write_bytes(b"icns" + struct.pack(">I", len(payload) + 8) + payload)
 
 
-def main():
+def check_installable(destination: Path):
+    """Refuse to replace an app that is open, or anything that is not MacDev."""
+    if destination.is_symlink():
+        raise ValueError(f"{destination} is a link. Remove it first.")
+    if not destination.exists():
+        return
+    try:
+        identifier = plistlib.loads((destination / "Contents/Info.plist").read_bytes()).get("CFBundleIdentifier")
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        identifier = None
+    if identifier != BUNDLE_ID:
+        raise ValueError(f"{destination} is not MacDev, so it was left alone.")
+    processes = subprocess.run(["ps", "-axo", "comm="], check=True, capture_output=True, text=True).stdout
+    if str(destination / "Contents/MacOS/MacDev") in processes.splitlines():
+        raise ValueError("MacDev is open. Quit it (Cmd-Q) and run this again.")
+
+
+def install_app(app: Path, destination: Path):
+    """Copy APP next to DESTINATION, then swap it in; a failed copy leaves the old app in place."""
+    check_installable(destination)
+    with tempfile.TemporaryDirectory(prefix=".macdev-install-", dir=destination.parent) as temporary:
+        staged = Path(temporary) / "new.app"
+        previous = Path(temporary) / "previous.app"
+        shutil.copytree(app, staged, symlinks=True)
+        if destination.exists():
+            destination.rename(previous)
+        try:
+            staged.rename(destination)
+        except OSError:
+            if previous.exists():
+                previous.rename(destination)
+            raise
+
+
+def parse_arguments(root: Path) -> tuple[argparse.Namespace, str]:
+    """The options and the backend interpreter; exits with a message if either cannot work."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--python",
@@ -62,8 +99,17 @@ def main():
         action="store_true",
         help="For environments that cannot run SwiftPM's nested build sandbox.",
     )
+    parser.add_argument(
+        "--install",
+        action="store_true",
+        help=f"Also install the built app as {INSTALLED_APP}, replacing an older MacDev there.",
+    )
     args = parser.parse_args()
-    root = Path(__file__).resolve().parent.parent
+    if args.install:
+        try:
+            check_installable(INSTALLED_APP)  # before the build, so nobody waits for a refusal
+        except ValueError as exc:
+            parser.error(str(exc))
     requested = args.python
     if requested is None:
         venv_python = root / ".venv/bin/python"
@@ -78,6 +124,12 @@ def main():
             f"{python} cannot import click and rich. Install the backend first "
             "(pip install -e .) or pass --python with an interpreter that has them."
         )
+    return args, python
+
+
+def main():
+    root = Path(__file__).resolve().parent.parent
+    args, python = parse_arguments(root)
     package = root / "macos"
     environment = os.environ.copy()
     environment.setdefault("CLANG_MODULE_CACHE_PATH", str(package / ".build/clang-cache"))
@@ -131,7 +183,7 @@ def main():
         plistlib.dump(
             {
                 "CFBundleExecutable": "MacDev",
-                "CFBundleIdentifier": "local.macdev.desktop",
+                "CFBundleIdentifier": BUNDLE_ID,
                 "CFBundleName": "MacDev",
                 "CFBundleDisplayName": "MacDev",
                 "CFBundlePackageType": "APPL",
@@ -144,7 +196,15 @@ def main():
             output,
         )
     subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app)], check=True)
-    print(f"Built {app}\nOpen it in Finder, or run: open '{app}'")
+    print(f"Built {app}")
+    if args.install:
+        try:
+            install_app(app, INSTALLED_APP)
+        except (OSError, ValueError) as exc:
+            sys.exit(f"Could not install the app: {exc}")
+        app = INSTALLED_APP
+        print(f"Installed {app}")
+    print(f"Open it in Finder, or run: open '{app}'")
 
 
 if __name__ == "__main__":

@@ -52,6 +52,10 @@ python3 scripts/build_macos_app.py
 open build/MacDev.app
 ```
 
+Add `--install` to also put the app in `/Applications`, replacing an older MacDev there.
+Quit MacDev first; the script stops before building if the installed copy is open.
+The installed app still uses the selected Python interpreter, so keep this project's `.venv` in place.
+
 Use `--python /absolute/path/to/python3` to select a different backend interpreter.
 The build prints an import error if that interpreter lacks the dependencies;
 install this project with it first. For development without an app bundle:
